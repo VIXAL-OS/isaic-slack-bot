@@ -46,6 +46,9 @@ if Q.backend == "alibaba":  # Discord bot: Qwen 3.8 Flash on Alibaba US by defau
           Q.backends["fireworks"]["model"].endswith("/qwen3p8-max"))
 else:  # isaic-slack-bot: Fireworks 3.8 Max is the default
     check("qwen slug qwen3p8-max", Q.model_id.endswith("/qwen3p8-max"))
+    check("Qwen's Fireworks default uses Max input, output and cache prices",
+          (Q.input_cost_per_million, Q.output_cost_per_million, Q.cached_input_cost_per_million)
+          == (2.00, 6.00, 0.25))
 check("glm slug glm-5p3", bot.GLM_PROVIDER.model_id.endswith("/glm-5p3"))
 
 if Q.backend == "alibaba":
@@ -66,14 +69,24 @@ if Q.backend == "alibaba":
         check("no DASHSCOPE key → Qwen off, GLM still on", not ps["qwen"].enabled and ps["glm"].enabled)
         os.environ["DASHSCOPE_API_KEY"] = "ds-test"
         q = fresh({})["qwen"]
-        check("DASHSCOPE key → Qwen on, 1M ctx, Alibaba price",
-              q.enabled and q.max_context_tokens == 1_000_000 and q.input_cost_per_million == 0.113)
+        check("DASHSCOPE key → Qwen on with 1M context",
+              q.enabled and q.max_context_tokens == 1_000_000)
+        check("Qwen uses US-only input, output and implicit-cache prices",
+              (q.input_cost_per_million, q.output_cost_per_million, q.cached_input_cost_per_million)
+              == (0.15, 0.47, 0.016))
+        q.load_stats({"input_tokens": 1_000_000, "token_cost": 0.113})
+        q.record_usage(input_tokens=100_000, output_tokens=10_000, cached_input_tokens=500_000)
+        check("new US-only usage adds $0.0277 to the saved Qwen spend",
+              abs(q.get_cost() - (0.113 + 0.0277)) < 1e-12)
         del os.environ["DASHSCOPE_API_KEY"]
         q = fresh({"providers": {"qwen": {"backend": "fireworks"}}})["qwen"]
         check("backend=fireworks → Max slug, Fireworks key, 256k ctx, Max energy",
               q.enabled and q.model_id.endswith("/qwen3p8-max")
               and q.api_key_env == "FIREWORKS_API_KEY" and q.max_context_tokens == 256_000
-              and q.est_wh_per_1k_tokens == 0.35 and q.input_cost_per_million == 2.00)
+              and q.est_wh_per_1k_tokens == 0.35)
+        check("Fireworks Max uses its own input, output and cache prices",
+              (q.input_cost_per_million, q.output_cost_per_million, q.cached_input_cost_per_million)
+              == (2.00, 6.00, 0.25))
     finally:
         bot._PROVIDER_CONSTANTS = orig_constants
         for k, v in saved.items():

@@ -142,7 +142,7 @@ class Migration(unittest.TestCase):
 
     def test_qwen_rate_matches_its_backend(self):
         if module.QWEN_PROVIDER.backend == "alibaba":
-            self.assertEqual(module.QWEN_PROVIDER.cached_input_cost_per_million, .014)
+            self.assertEqual(module.QWEN_PROVIDER.cached_input_cost_per_million, .016)
         else:
             self.assertTrue(module.QWEN_PROVIDER.model_id.startswith("accounts/fireworks/models/qwen"))
             self.assertEqual(module.QWEN_PROVIDER.cached_input_cost_per_million, .25)

@@ -130,7 +130,7 @@ the history, and `openai_messages.insert(0, ...)` puts that at the very head of 
 prompt. The memory context (changes whenever a `[note:]` lands) and the
 sparse-memory nudge (flips at the `<3` boundary) therefore re-billed the whole
 prompt at full input price. DeepSeek is $0.003/M cached vs $0.15/M miss (50×),
-Kimi $0.30/M vs $3/M (10×), Qwen $0.014/M cached.
+Kimi $0.30/M vs $3/M (10×). ISAIC uses Qwen 3.8 Max on Fireworks at $0.25/M cached input. Hydra uses Qwen 3.8 Flash on Alibaba US-only at $0.016/M cached input.
 
 The prompt is now split: `stable_system` stays the cacheable prefix, and
 `volatile_context` is appended to the newest user turn by `_append_volatile_context`.
