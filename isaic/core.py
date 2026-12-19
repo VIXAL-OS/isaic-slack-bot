@@ -24,7 +24,7 @@ import anthropic
 from collections import defaultdict, OrderedDict
 from dataclasses import dataclass, field
 from types import SimpleNamespace
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Optional
 from functools import partial
 import json
@@ -423,6 +423,7 @@ class ModelProvider:
     # untouched. Empty → flat pricing.
     peak_windows_utc: tuple = ()
     peak_multiplier: float = 1.0
+    peak_exempt_dates_utc: frozenset[date] = frozenset()
 
     # Server-side tool pricing, billed PER REQUEST rather than per token.
     # DeepSeek's Search & Fetch APIs (/v1/tools/search, /v1/tools/fetch) bill
@@ -540,14 +541,14 @@ class ModelProvider:
     total_tokens_by_selection: dict = field(default_factory=dict)
 
     def is_peak(self, when: Optional[datetime] = None) -> bool:
-        """True if `when` (default: now) falls in one of this provider's
-        peak-pricing windows. Ignores public holidays (DeepSeek exempts
-        Chinese ones), so a holiday turn over-reports — the safe direction."""
+        """Check this provider's peak windows and calendar exclusions."""
         if not self.peak_windows_utc or self.peak_multiplier == 1.0:
             return False
         # astimezone, not just _as_utc: weekday/hour must be read in UTC even
         # for an aware non-UTC timestamp (_as_utc only tags naive ones).
         when = (_as_utc(when) or _utcnow()).astimezone(timezone.utc)
+        if when.date() in self.peak_exempt_dates_utc:
+            return False
         return any(
             when.weekday() in days and start <= when.hour < end
             for days, start, end in self.peak_windows_utc
@@ -950,6 +951,22 @@ CLAUDE_PROVIDER = ModelProvider(
     train_tco2e=8000.0,        # undisclosed — order-of-magnitude estimate for an Opus-class US train
 )
 
+# DeepSeek exempts Chinese public holidays. Both peak windows fall on the
+# same calendar date in UTC and Beijing. Weekends stay off-peak even on
+# make-up workdays. Add each State Council schedule when published.
+# https://www.beijing.gov.cn/zhengce/zhengcefagui/202511/t20251104_4258873.html
+# https://www.forestry.gov.cn/lyj/1/szxx/20261105/695102.html
+_DEEPSEEK_HOLIDAYS = frozenset(
+    date(year, month, day)
+    for year, month, first, last in (
+        (2026, 1, 1, 3), (2026, 2, 15, 23), (2026, 4, 4, 6),
+        (2026, 5, 1, 5), (2026, 6, 19, 21), (2026, 9, 25, 27), (2026, 10, 1, 7),
+        (2027, 1, 1, 3), (2027, 2, 5, 13), (2027, 4, 3, 5),
+        (2027, 5, 1, 5), (2027, 6, 9, 9), (2027, 9, 15, 15), (2027, 10, 1, 7),
+    )
+    for day in range(first, last + 1)
+)
+
 DEEPSEEK_PROVIDER = ModelProvider(
     name="Deepseek",
     id="deepseek",
@@ -970,9 +987,9 @@ DEEPSEEK_PROVIDER = ModelProvider(
     # Auto server-side prefix caching; cached input bills at ~98% off.
     cached_input_cost_per_million=0.003,
     # Peak 01:00–04:00 + 06:00–10:00 UTC, Mon–Fri (= Beijing 09–12 + 14–18).
-    # US Eastern: Sun–Thu 9pm–midnight + weekday 2–6am.
     peak_windows_utc=(((0, 1, 2, 3, 4), 1, 4), ((0, 1, 2, 3, 4), 6, 10)),
     peak_multiplier=2.0,
+    peak_exempt_dates_utc=_DEEPSEEK_HOLIDAYS,
     # Search & Fetch server-side tools: $0.75 per 1,000 successful requests
     # EACH, metered separately, live since 2026-10-31 16:00 UTC. Flat — the
     # peak multiplier does not apply. We don't call them (search runs on
@@ -4750,6 +4767,39 @@ Return one JSON object only:
                  "(set GEMINI_API_KEY for native grounding or TAVILY_API_KEY for Tavily).",
         )
 
+    async def _search_tool_messages(self, provider: ModelProvider, calls: list[dict]) -> list[dict]:
+        """Run independent searches from one assistant turn, preserving tool order."""
+        slots = asyncio.Semaphore(4)
+
+        async def run(call: dict) -> str:
+            function = call["function"]
+            if function["name"] != "web_search":
+                return (
+                    f"Error: no tool named '{function['name']}' is "
+                    "available. Answer from what you already have."
+                )
+            try:
+                args = json.loads(function["arguments"])
+            except (TypeError, ValueError):
+                args = None
+            query = args.get("query") if isinstance(args, dict) else None
+            if not isinstance(query, str) or not query.strip():
+                return "Error: web_search requires a non-empty query string."
+            async with slots:
+                try:
+                    result = await self._search_for(provider, query)
+                    return result.text
+                except Exception as exc:
+                    # An unexpected backend failure still needs a reply for this ID.
+                    return f"Search error: {type(exc).__name__}"
+
+        # gather returns results in input order, even when the last call finishes first.
+        results = await asyncio.gather(*(run(call) for call in calls))
+        return [
+            {"role": "tool", "tool_call_id": call["id"], "content": content}
+            for call, content in zip(calls, results)
+        ]
+
     # ----- Reading material (bookclub mode) -----
 
     AO3_WORK_ID_RE = re.compile(r"archiveofourown\.org/works/(\d+)")
@@ -6044,31 +6094,8 @@ Return one JSON object only:
                     )
                 openai_messages.append(tool_assistant)
 
-                # Execute each tool call. Routed through _search_for so each
-                # provider uses its configured backend (Deepseek → Tavily,
-                # Gemini → native google_search grounding, etc.).
-                # Every tool_call id must be answered by exactly one tool message,
-                # or the follow-up request is malformed and the API 400s. An
-                # unrecognized tool name still gets an answer, not silence.
-                for tool_call in assistant_msg.tool_calls:
-                    if tool_call.function.name == "web_search":
-                        try:
-                            args = json.loads(tool_call.function.arguments or "{}")
-                        except ValueError:
-                            args = {}
-                        query = args.get("query", "")
-                        search_result = await self._search_for(provider, query)
-                        content = search_result.text
-                    else:
-                        content = (
-                            f"Error: no tool named '{tool_call.function.name}' is "
-                            f"available. Answer from what you already have."
-                        )
-                    openai_messages.append({
-                        "role": "tool",
-                        "tool_call_id": tool_call.id,
-                        "content": content,
-                    })
+                # Complete every ID before the next model turn can request more tools.
+                openai_messages.extend(await self._search_tool_messages(provider, rebuilt_calls))
 
                 # Continue conversation with tool results — refresh messages
                 # since api_kwargs holds a stripped copy.

@@ -101,7 +101,7 @@ check("Mon 05:59 UTC off-peak", not D.is_peak(utc(2026, 9, 21, 5, 59)))
 check("Mon 06:00 UTC peak", D.is_peak(utc(2026, 9, 21, 6, 0)))
 check("Mon 09:59 UTC peak", D.is_peak(utc(2026, 9, 21, 9, 59)))
 check("Mon 10:00 UTC off-peak", not D.is_peak(utc(2026, 9, 21, 10, 0)))
-check("Fri 07:00 UTC peak", D.is_peak(utc(2026, 9, 25, 7, 0)))
+check("ordinary Friday 07:00 UTC peak", D.is_peak(utc(2026, 9, 18, 7, 0)))
 check("Sat 07:00 UTC off-peak", not D.is_peak(utc(2026, 9, 26, 7, 0)))
 check("Sun 02:00 UTC off-peak", not D.is_peak(utc(2026, 9, 27, 2, 0)))
 check("naive datetime treated as UTC", D.is_peak(datetime(2026, 9, 21, 1, 30)))
@@ -109,6 +109,20 @@ edt = timezone(timedelta(hours=-4))
 check("Sun 21:30 EDT (= Mon 01:30 UTC) peak",
       D.is_peak(datetime(2026, 9, 20, 21, 30, tzinfo=edt)))
 check("is_peak() with no arg doesn't raise", D.is_peak() in (True, False))
+
+print("Chinese public holidays")
+for year, month, day in (
+    (2026, 9, 25), (2026, 10, 1), (2026, 10, 7),
+    (2027, 1, 1), (2027, 2, 5), (2027, 2, 12), (2027, 4, 5),
+    (2027, 5, 5), (2027, 6, 9), (2027, 9, 15), (2027, 10, 7),
+):
+    check(f"{year}-{month:02}-{day:02} skips both peak windows",
+          all(not D.is_peak(utc(year, month, day, hour)) for hour in (1, 6)))
+check("peak resumes after Golden Week", D.is_peak(utc(2026, 10, 8, 1)))
+check("make-up Saturday stays off-peak", not D.is_peak(utc(2026, 10, 10, 6)))
+check("previous evening in EDT is already Mid-Autumn Festival in Beijing",
+      not D.is_peak(datetime(2026, 9, 24, 21, 30, tzinfo=edt)))
+check("ordinary Thursday after Spring Festival is peak", D.is_peak(utc(2027, 2, 18, 6)))
 
 print("cost math")
 base = 0.15 + 0.60 + 0.003
@@ -124,6 +138,9 @@ check("token buckets unaffected by surcharge",
 q = copy.deepcopy(D)
 q.load_stats(p.to_stats_dict())
 check("to_stats_dict/load_stats round-trips surcharge", abs(q.get_cost() - p.get_cost()) < 1e-9)
+q.record_usage(1_000_000, 1_000_000, 1_000_000, when=utc(2027, 2, 8, 2))
+check("holiday bills base rates and preserves earlier surcharges",
+      abs(q.get_cost() - base * 4) < 1e-9 and q.total_peak_surcharge == p.total_peak_surcharge)
 r = copy.deepcopy(D)
 r.load_stats({"input_tokens": 5})
 check("pre-surcharge stats dict loads as 0", r.total_peak_surcharge == 0.0)

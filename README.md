@@ -75,6 +75,10 @@ Talk to it in an allowed channel (the bot replies in a thread). Highlights:
 - `!speak <汉字>` — Mandarin TTS (forced tones)   ·   `!french <phrase>` — French TTS + IPA (needs Azure)
 - React 👍/👎 to a reply to calibrate routing.
 
+When a model requests several web searches in one turn through the OpenAI-compatible API, ISAIC runs up to four at once. Each search returns a result or an error in the original request order before the next model turn.
+
+DeepSeek's direct API doubles token rates on weekdays from 01:00–04:00 and 06:00–10:00 UTC. Weekends and Chinese public holidays are off-peak. `!cost` tracks the surcharge separately for each new call. The bundled holiday calendar covers 2026 and 2027. Add each new State Council schedule to `_DEEPSEEK_HOLIDAYS` when published. [DeepSeek pricing](https://api-docs.deepseek.com/quick_start/pricing/)
+
 ## Speaker-aware participation
 
 The default `auto` mode stays conversational when only one human is active. If a second human
