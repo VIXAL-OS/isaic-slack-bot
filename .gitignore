@@ -2,6 +2,8 @@
 .env
 config.json
 memories.json
+deepseek-holidays-*.json
+deepseek-holidays-*.json.tmp
 
 # Python
 __pycache__/

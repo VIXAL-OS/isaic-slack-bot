@@ -25,6 +25,7 @@ from collections import defaultdict, OrderedDict
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 from typing import Optional
 from functools import partial
 import json
@@ -953,7 +954,7 @@ CLAUDE_PROVIDER = ModelProvider(
 
 # DeepSeek exempts Chinese public holidays. Both peak windows fall on the
 # same calendar date in UTC and Beijing. Weekends stay off-peak even on
-# make-up workdays. Add each State Council schedule when published.
+# make-up workdays. These reviewed dates work offline. New years load below.
 # https://www.beijing.gov.cn/zhengce/zhengcefagui/202511/t20251104_4258873.html
 # https://www.forestry.gov.cn/lyj/1/szxx/20261105/695102.html
 _DEEPSEEK_HOLIDAYS = frozenset(
@@ -966,6 +967,121 @@ _DEEPSEEK_HOLIDAYS = frozenset(
     )
     for day in range(first, last + 1)
 )
+
+
+class _DeepSeekHolidayCalendar:
+    """Keep direct-API pricing current without doing I/O on a chat turn."""
+
+    _MAX_BYTES = 64 * 1024
+    _URL = "https://raw.githubusercontent.com/NateScarlet/holiday-cn/master/{year}.json"
+
+    def __init__(self, provider: ModelProvider, directory: Path = Path(".")):
+        self.provider = provider
+        self.directory = directory
+        self.schedules: dict[int, frozenset[date]] = {}
+        self.checked: dict[int, date] = {}
+
+    @staticmethod
+    def _parse(raw: bytes, year: int) -> frozenset[date]:
+        data = json.loads(raw)
+        if not isinstance(data, dict) or data.get("year") != year:
+            raise ValueError("wrong calendar year")
+        # The references are metadata only. Some notices use legacy HTTP URLs.
+        papers = data.get("papers")
+        if not isinstance(papers, list) or not any(
+            isinstance(url, str) and url.startswith(("https://www.gov.cn/", "http://www.gov.cn/"))
+            for url in papers
+        ):
+            raise ValueError("missing State Council notice")
+        rows = data.get("days")
+        if not isinstance(rows, list) or len(rows) > 64:
+            raise ValueError("invalid calendar size")
+        seen, holidays = set(), set()
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get("isOffDay"), bool):
+                raise ValueError("invalid day flag")
+            stamp = row.get("date")
+            if not isinstance(stamp, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", stamp):
+                raise ValueError("invalid calendar date")
+            day = date.fromisoformat(stamp)
+            # Notices are indexed by title year. New Year can start in December.
+            if day in seen or not date(year - 1, 12, 25) <= day <= date(year, 12, 31):
+                raise ValueError("duplicate or out-of-range day")
+            seen.add(day)
+            if row["isOffDay"]:  # Ignore make-up workdays.
+                holidays.add(day)
+        # Reject a placeholder or partial schedule before replacing a good one.
+        fixed = {date(year, m, d) for m, d in ((1, 1), (5, 1), (10, 1), (10, 2), (10, 3))}
+        if not (13 <= len(holidays) <= 45 and fixed <= holidays
+                and sum(date(year, 1, 20) <= d <= date(year, 2, 28) for d in holidays) >= 4
+                and any(d.month == 4 for d in holidays)
+                and any(date(year, 5, 15) <= d <= date(year, 6, 30) for d in holidays)):
+            raise ValueError("incomplete calendar")
+        return frozenset(holidays)
+
+    async def _fetch(self, year: int) -> bytes:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=12)) as session:
+            async with session.get(self._URL.format(year=year), allow_redirects=False) as response:
+                response.raise_for_status()
+                if response.status != 200:
+                    raise ValueError("unexpected calendar response")
+                body = bytearray()
+                async for chunk in response.content.iter_chunked(8192):
+                    body.extend(chunk)
+                    if len(body) > self._MAX_BYTES:
+                        raise ValueError("oversized calendar")
+                return bytes(body)
+
+    def _apply(self, year: int, raw: bytes) -> None:
+        self.schedules[year] = self._parse(raw, year)
+        self.provider.peak_exempt_dates_utc = _DEEPSEEK_HOLIDAYS.union(*self.schedules.values())
+
+    async def refresh(self, today: date) -> None:
+        # The next schedule is usually published in Q4. Check both files then,
+        # since the next notice may also exempt the last days of this year.
+        for year in range(today.year, today.year + (2 if today.month >= 10 else 1)):
+            if date(year, 1, 1) in _DEEPSEEK_HOLIDAYS:
+                continue  # Keep the reviewed schedules authoritative.
+            path = self.directory / f"deepseek-holidays-{year}.json"
+            if year not in self.schedules:
+                try:
+                    with path.open("rb") as cached:
+                        raw = cached.read(self._MAX_BYTES + 1)
+                    if len(raw) > self._MAX_BYTES:
+                        raise ValueError("oversized calendar")
+                    self._apply(year, raw)
+                    self.checked[year] = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).date()
+                except FileNotFoundError:
+                    pass
+                except Exception as exc:
+                    print(f"⚠️  Ignoring invalid DeepSeek holiday cache for {year} ({type(exc).__name__})")
+            if year in self.checked and 0 <= (today - self.checked[year]).days < 7:
+                continue
+            try:
+                raw = await self._fetch(year)
+                self._apply(year, raw)
+            except Exception as exc:
+                if year > today.year and isinstance(exc, aiohttp.ClientResponseError) and exc.status == 404:
+                    continue  # Next year's notice isn't out yet.
+                fallback = "using previous dates" if year in self.schedules else "weekday rates only"
+                print(f"⚠️  DeepSeek calendar {year} unavailable ({type(exc).__name__}), {fallback}. Retrying daily.")
+                continue
+            # Use valid dates immediately, even if this host can't persist them.
+            try:
+                tmp = path.with_suffix(".json.tmp")
+                tmp.write_bytes(raw)
+                tmp.replace(path)
+                self.checked[year] = today
+                print(f"DeepSeek calendar updated for {year} ({len(self.schedules[year])} days off)")
+            except OSError as exc:
+                print(f"⚠️  DeepSeek calendar {year} active in memory only ({type(exc).__name__})")
+
+    async def run(self) -> None:
+        print("DeepSeek holiday auto-update enabled")
+        while True:
+            await self.refresh(_utcnow().date())
+            await asyncio.sleep(24 * 60 * 60)
+
 
 DEEPSEEK_PROVIDER = ModelProvider(
     name="Deepseek",
@@ -3729,6 +3845,9 @@ class IsaicBot:
     async def setup_hook(self) -> None:
         """Load persisted state + start the periodic-save task (called by start())."""
         self.manager.load_memories(providers=self.usage_providers)
+        p = self.deepseek_provider
+        if p.enabled and p.backend == "api" and p.cost_mode == "metered" and p.peak_windows_utc:
+            self._holiday_task = asyncio.create_task(_DeepSeekHolidayCalendar(p).run())
         # Belt-and-suspenders: sweep orphaned Gemini caches before we start
         # handling messages (race-free here — nothing is creating caches yet).
         await self._reconcile_gemini_caches()
@@ -3752,6 +3871,10 @@ class IsaicBot:
     async def close(self) -> None:
         """Clean shutdown - save memories before closing."""
         self._closed = True
+        task = getattr(self, "_holiday_task", None)
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
         if self.manager.needs_save:
             print("💾 Saving memories before shutdown...")
             await self.manager.save_memories_async(providers=self.usage_providers)

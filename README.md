@@ -77,7 +77,11 @@ Talk to it in an allowed channel (the bot replies in a thread). Highlights:
 
 When a model requests several web searches in one turn through the OpenAI-compatible API, ISAIC runs up to four at once. Each search returns a result or an error in the original request order before the next model turn.
 
-DeepSeek's direct API doubles token rates on weekdays from 01:00–04:00 and 06:00–10:00 UTC. Weekends and Chinese public holidays are off-peak. `!cost` tracks the surcharge separately for each new call. The bundled holiday calendar covers 2026 and 2027. Add each new State Council schedule to `_DEEPSEEK_HOLIDAYS` when published. [DeepSeek pricing](https://api-docs.deepseek.com/quick_start/pricing/)
+DeepSeek's direct API doubles token rates on weekdays from 01:00–04:00 and 06:00–10:00 UTC. Weekends and Chinese public holidays are off-peak. `!cost` tracks the surcharge separately for each new call. [DeepSeek pricing](https://api-docs.deepseek.com/quick_start/pricing/)
+
+**Automatic holiday updates.** The bot includes the reviewed 2026 and 2027 schedules. When the metered DeepSeek API is enabled, a background task checks [holiday-cn](https://github.com/NateScarlet/holiday-cn) for missing years, including the next year starting in October. It retries daily until a valid schedule is available, then checks weekly for corrections. New dates take effect immediately and are saved in `deepseek-holidays-YYYY.json` for offline restarts.
+
+If the feed is unavailable or fails validation, the bot keeps the last valid dates. If it has no schedule for the current year, it logs a warning and uses ordinary weekday peak hours until the next successful update. Past charges are unchanged.
 
 ## Speaker-aware participation
 
